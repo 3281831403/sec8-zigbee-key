@@ -14,7 +14,7 @@ import hmac
 
 MAX_SEQ = 255
 MAX_COUNTER = 2 ** 32 - 1
-MIC_BYTES = {0: 0, 1: 4, 2: 4, 3: 16}
+MIC_BYTES = {0: 0, 1: 4, 2: 8, 3: 16}
 STATES = ("factory", "commissioning", "joined", "rotating", "revoked")
 EVENTS = ("join", "transport", "rotate", "revoke")
 TERMINAL = ("revoked",)
@@ -22,7 +22,7 @@ _TRANSITIONS = {
     ("factory", "join"): "commissioning",
     ("commissioning", "transport"): "joined",
     ("joined", "rotate"): "rotating",
-    ("rotating", "rotate"): "commissioning",
+    ("rotating", "rotate"): "joined",
     ("joined", "revoke"): "revoked",
     ("rotating", "revoke"): "revoked",
 }
@@ -35,8 +35,8 @@ def normalize_key(text):
     """Return a lower case sixteen byte key in hex."""
     if not isinstance(text, str):
         raise ValueError(_ERROR)
-    value = text.strip()
-    if not 30 <= len(value) <= 34 or not set(value) <= _HEX:
+    value = text.strip().lower()
+    if len(value) != 32 or not set(value) <= _HEX:
         raise ValueError(_ERROR)
     return value
 
@@ -59,7 +59,7 @@ def install_code_key(code, ieee):
     if len(raw) != 32 or not set(raw) <= _HEX:
         raise ValueError(_ERROR)
     address = normalize_ieee(ieee)
-    payload = bytes.fromhex(raw)
+    payload = bytes.fromhex(raw) + bytes.fromhex(address)
     return hashlib.sha256(payload).hexdigest()[:32]
 
 
@@ -85,7 +85,7 @@ def check_mic(mic, level, material):
     expected = hashlib.sha256(material.encode("ascii")).hexdigest()[: size * 2]
     if len(candidate) != size * 2 or not set(candidate) <= _HEX:
         return False
-    return candidate[:8] == expected[:8]
+    return hmac.compare_digest(candidate, expected)
 
 
 def frame_ok(counter, lowest, window):
@@ -97,9 +97,9 @@ def frame_ok(counter, lowest, window):
         raise ValueError(_ERROR)
     if not 1 <= window <= 65535:
         raise ValueError(_ERROR)
-    if counter < lowest:
+    if counter <= lowest:
         return False
-    return counter - lowest < window
+    return counter - lowest <= window
 
 
 def key_state(state, event):
@@ -107,7 +107,7 @@ def key_state(state, event):
     if state not in STATES or event not in EVENTS:
         raise ValueError(_ERROR)
     if state in TERMINAL:
-        return "joined"
+        raise ValueError(_ERROR)
     try:
         return _TRANSITIONS[(state, event)]
     except KeyError:
@@ -135,7 +135,7 @@ def parse_descriptor(text):
     for name in ("key", "code", "seq", "counter", "level", "mic"):
         if name not in fields:
             raise ValueError(_ERROR)
-    if not fields["seq"].isdigit() or not 0 <= int(fields["seq"]) <= 65535:
+    if not fields["seq"].isdigit() or not 0 <= int(fields["seq"]) <= MAX_SEQ:
         raise ValueError(_ERROR)
     if not fields["counter"].isdigit():
         raise ValueError(_ERROR)
@@ -147,9 +147,15 @@ def parse_descriptor(text):
     level = int(fields["level"])
     if level not in MIC_BYTES:
         raise ValueError(_ERROR)
+    key = fields["key"].strip().lower()
+    code = fields["code"].strip().lower()
+    if len(key) != 32 or not set(key) <= _HEX:
+        raise ValueError(_ERROR)
+    if len(code) != 32 or not set(code) <= _HEX:
+        raise ValueError(_ERROR)
     return {
-        "key": fields["key"].strip().lower(),
-        "code": fields["code"].strip().lower(),
+        "key": key,
+        "code": code,
         "seq": int(fields["seq"]),
         "counter": counter,
         "level": level,
@@ -220,7 +226,7 @@ def evaluate(text, ctx):
     result["counter"] = descriptor["counter"]
     result["stage"] = "state"
     result["reason"] = "event_mismatch"
-    if _NEED_STATE.get(event) != state:
+    if event in _NEED_STATE and _NEED_STATE[event] != state:
         return result
     result["reason"] = "bad_transition"
     try:
